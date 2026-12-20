@@ -1,0 +1,325 @@
+name: Build mod
+
+# Builds the Stair Sit mod for Minecraft 1.16.5 (Forge 36.2.39) on GitHub servers.
+# Result: a .jar in Releases (right side of the repo page) and in the run's Artifacts.
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Java 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Download Forge MDK 1.16.5
+        run: |
+          set -e
+          curl -fL --retry 3 -o mdk.zip https://maven.minecraftforge.net/net/minecraftforge/forge/1.16.5-36.2.39/forge-1.16.5-36.2.39-mdk.zip
+          mkdir mdk
+          unzip -q mdk.zip -d mdk
+          BUILD_GRADLE="$(find mdk -maxdepth 2 -name build.gradle | head -n 1)"
+          echo "MDK_DIR=$(dirname "$BUILD_GRADLE")" >> "$GITHUB_ENV"
+
+      - name: Add mod sources
+        run: |
+          set -e
+          cd "$MDK_DIR"
+          rm -rf src
+          mkdir -p src/main/java/com/stairsit src/main/java/com/stairsit/client src/main/resources src/main/resources/META-INF
+          cat > src/main/java/com/stairsit/StairSitMod.java <<'EOF_STAIRSIT'
+          package com.stairsit;
+
+          import net.minecraftforge.fml.common.Mod;
+          import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
+
+          @Mod(StairSitMod.MOD_ID)
+          public class StairSitMod {
+              public static final String MOD_ID = "stairsit";
+
+              public StairSitMod() {
+                  ModEntities.ENTITIES.register(FMLJavaModLoadingContext.get().getModEventBus());
+              }
+          }
+          EOF_STAIRSIT
+          cat > src/main/java/com/stairsit/ModEntities.java <<'EOF_STAIRSIT'
+          package com.stairsit;
+
+          import net.minecraft.entity.EntityClassification;
+          import net.minecraft.entity.EntityType;
+          import net.minecraftforge.fml.RegistryObject;
+          import net.minecraftforge.registries.DeferredRegister;
+          import net.minecraftforge.registries.ForgeRegistries;
+
+          public class ModEntities {
+              public static final DeferredRegister<EntityType<?>> ENTITIES =
+                      DeferredRegister.create(ForgeRegistries.ENTITIES, StairSitMod.MOD_ID);
+
+              public static final RegistryObject<EntityType<SeatEntity>> SEAT = ENTITIES.register("seat",
+                      () -> EntityType.Builder.<SeatEntity>create(SeatEntity::new, EntityClassification.MISC)
+                              .size(0.0F, 0.0F)
+                              .build(StairSitMod.MOD_ID + ":seat"));
+          }
+          EOF_STAIRSIT
+          cat > src/main/java/com/stairsit/SeatEntity.java <<'EOF_STAIRSIT'
+          package com.stairsit;
+
+          import net.minecraft.block.StairsBlock;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.EntityType;
+          import net.minecraft.nbt.CompoundNBT;
+          import net.minecraft.network.IPacket;
+          import net.minecraft.world.World;
+          import net.minecraftforge.fml.network.NetworkHooks;
+
+          /**
+           * Invisible "seat": the player rides it as a passenger, so they look seated.
+           * It disappears when the player stands up or the stair is broken.
+           */
+          public class SeatEntity extends Entity {
+
+              /** How far the rider is lowered relative to the seat. Change this if the player sits too high or too low. */
+              private static final double RIDE_OFFSET = -0.25D;
+
+              public SeatEntity(EntityType<?> type, World world) {
+                  super(type, world);
+                  this.noClip = true;
+                  this.setInvulnerable(true);
+              }
+
+              @Override
+              protected void registerData() {
+              }
+
+              @Override
+              protected void readAdditional(CompoundNBT compound) {
+              }
+
+              @Override
+              protected void writeAdditional(CompoundNBT compound) {
+              }
+
+              @Override
+              public IPacket<?> createSpawnPacket() {
+                  return NetworkHooks.getEntitySpawningPacket(this);
+              }
+
+              @Override
+              public double getMountedYOffset() {
+                  return RIDE_OFFSET;
+              }
+
+              @Override
+              public void tick() {
+                  super.tick();
+                  if (!this.world.isRemote) {
+                      boolean noRider = this.getPassengers().isEmpty();
+                      boolean stairGone = !(this.world.getBlockState(this.getPosition()).getBlock() instanceof StairsBlock);
+                      if (noRider || stairGone) {
+                          this.remove();
+                      }
+                  }
+              }
+          }
+          EOF_STAIRSIT
+          cat > src/main/java/com/stairsit/SitHandler.java <<'EOF_STAIRSIT'
+          package com.stairsit;
+
+          import net.minecraft.block.BlockState;
+          import net.minecraft.block.StairsBlock;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.state.properties.Half;
+          import net.minecraft.state.properties.StairsShape;
+          import net.minecraft.util.ActionResultType;
+          import net.minecraft.util.Direction;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.math.AxisAlignedBB;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.world.World;
+          import net.minecraftforge.event.entity.player.PlayerInteractEvent;
+          import net.minecraftforge.eventbus.api.SubscribeEvent;
+          import net.minecraftforge.fml.common.Mod;
+
+          @Mod.EventBusSubscriber(modid = StairSitMod.MOD_ID)
+          public class SitHandler {
+
+              /** How far the seat is shifted from the block center toward the low side of the stair. */
+              private static final double SHIFT_FROM_BACK = 0.2D;
+
+              @SubscribeEvent
+              public static void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
+                  World world = event.getWorld();
+                  if (world.isRemote || event.getHand() != Hand.MAIN_HAND) {
+                      return;
+                  }
+
+                  PlayerEntity player = event.getPlayer();
+                  if (player.isSpectator() || player.isSneaking() || player.isPassenger()) {
+                      return;
+                  }
+                  // Sit only with empty hands so building and item use are not affected.
+                  if (!player.getHeldItemMainhand().isEmpty() || !player.getHeldItemOffhand().isEmpty()) {
+                      return;
+                  }
+
+                  BlockPos pos = event.getPos();
+                  BlockState state = world.getBlockState(pos);
+                  if (!(state.getBlock() instanceof StairsBlock) || state.get(StairsBlock.HALF) != Half.BOTTOM) {
+                      return;
+                  }
+
+                  // There must be free space above the stair.
+                  BlockPos above = pos.up();
+                  if (!world.getBlockState(above).getCollisionShape(world, above).isEmpty()) {
+                      return;
+                  }
+
+                  // Someone is already sitting on this stair.
+                  if (!world.getEntitiesWithinAABB(SeatEntity.class, new AxisAlignedBB(pos)).isEmpty()) {
+                      return;
+                  }
+
+                  double x = pos.getX() + 0.5D;
+                  double z = pos.getZ() + 0.5D;
+                  if (state.get(StairsBlock.SHAPE) == StairsShape.STRAIGHT) {
+                      Direction open = state.get(StairsBlock.FACING).getOpposite();
+                      x += open.getXOffset() * SHIFT_FROM_BACK;
+                      z += open.getZOffset() * SHIFT_FROM_BACK;
+                  }
+
+                  SeatEntity seat = new SeatEntity(ModEntities.SEAT.get(), world);
+                  seat.setPosition(x, pos.getY() + 0.5D, z);
+                  world.addEntity(seat);
+
+                  if (player.startRiding(seat)) {
+                      event.setCancellationResult(ActionResultType.SUCCESS);
+                      event.setCanceled(true);
+                  } else {
+                      seat.remove();
+                  }
+              }
+          }
+          EOF_STAIRSIT
+          cat > src/main/java/com/stairsit/client/SeatRenderer.java <<'EOF_STAIRSIT'
+          package com.stairsit.client;
+
+          import com.stairsit.SeatEntity;
+          import net.minecraft.client.renderer.entity.EntityRenderer;
+          import net.minecraft.client.renderer.entity.EntityRendererManager;
+          import net.minecraft.client.renderer.texture.AtlasTexture;
+          import net.minecraft.util.ResourceLocation;
+
+          /** The seat is invisible, so there is nothing to draw. */
+          public class SeatRenderer extends EntityRenderer<SeatEntity> {
+
+              public SeatRenderer(EntityRendererManager manager) {
+                  super(manager);
+              }
+
+              @Override
+              public ResourceLocation getEntityTexture(SeatEntity entity) {
+                  return AtlasTexture.LOCATION_BLOCKS_TEXTURE;
+              }
+          }
+          EOF_STAIRSIT
+          cat > src/main/java/com/stairsit/client/ClientSetup.java <<'EOF_STAIRSIT'
+          package com.stairsit.client;
+
+          import com.stairsit.ModEntities;
+          import com.stairsit.StairSitMod;
+          import net.minecraftforge.api.distmarker.Dist;
+          import net.minecraftforge.eventbus.api.SubscribeEvent;
+          import net.minecraftforge.fml.client.registry.RenderingRegistry;
+          import net.minecraftforge.fml.common.Mod;
+          import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
+
+          @Mod.EventBusSubscriber(modid = StairSitMod.MOD_ID, bus = Mod.EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
+          public class ClientSetup {
+
+              @SubscribeEvent
+              public static void onClientSetup(FMLClientSetupEvent event) {
+                  RenderingRegistry.registerEntityRenderingHandler(ModEntities.SEAT.get(), SeatRenderer::new);
+              }
+          }
+          EOF_STAIRSIT
+          cat > src/main/resources/META-INF/mods.toml <<'EOF_STAIRSIT'
+          modLoader="javafml"
+          loaderVersion="[36,)"
+          license="MIT"
+
+          [[mods]]
+          modId="stairsit"
+          version="1.0"
+          displayName="Stair Sit"
+          description='''
+          Sit on stairs: right-click a bottom-half stair with empty hands. Press Shift to stand up.
+          '''
+
+          [[dependencies.stairsit]]
+              modId="forge"
+              mandatory=true
+              versionRange="[36,)"
+              ordering="NONE"
+              side="BOTH"
+
+          [[dependencies.stairsit]]
+              modId="minecraft"
+              mandatory=true
+              versionRange="[1.16.5]"
+              ordering="NONE"
+              side="BOTH"
+          EOF_STAIRSIT
+          cat > src/main/resources/pack.mcmeta <<'EOF_STAIRSIT'
+          {
+              "pack": {
+                  "description": "Stair Sit resources",
+                  "pack_format": 6
+              }
+          }
+          EOF_STAIRSIT
+          find src -type f | sort
+
+      - name: Switch mappings and mod name
+        run: |
+          set -e
+          cd "$MDK_DIR"
+          sed -i -E "s/^([[:space:]]*)mappings channel:.*/\1mappings channel: 'snapshot', version: '20210309-1.16.5'/" build.gradle
+          sed -i -E "s/^archivesBaseName[[:space:]]*=.*/archivesBaseName = 'stairsit'/" build.gradle
+          grep -n "mappings channel" build.gradle
+          grep -n "archivesBaseName" build.gradle || true
+
+      - name: Build
+        run: |
+          set -eo pipefail
+          cd "$MDK_DIR"
+          chmod +x gradlew
+          ./gradlew build --no-daemon 2>&1 | tee build.log
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: stairsit-mod
+          path: ${{ env.MDK_DIR }}/build/libs/*.jar
+
+      - name: Publish release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" "$MDK_DIR"/build/libs/*.jar --repo "${{ github.repository }}" --title "Stair Sit build ${{ github.run_number }}" --notes "Forge 1.16.5 mod. Download the .jar and put it into the mods folder."
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ env.MDK_DIR }}/build.log
+          if-no-files-found: ignore
